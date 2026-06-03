@@ -3,6 +3,9 @@
 #include "qvwin32functions.h"
 #include "qvcocoafunctions.h"
 #include "qvlinuxx11functions.h"
+#ifdef Q_OS_MACOS
+#include <malloc/malloc.h>
+#endif
 #include <cstring>
 #include <random>
 #include <QMessageBox>
@@ -518,6 +521,19 @@ void QVImageCore::addToCache(const ReadData &&readData)
 
     qint64 pixmapMemoryKiB = qMax(pixmapMemoryBytes / 1024, 1LL);
     QVImageCore::imageCache.insert(cacheKey, new ReadData(std::move(readData)), pixmapMemoryKiB);
+
+#ifdef Q_OS_MACOS
+    // macOS libmalloc retains freed large blocks as dirty private pages in
+    // MALLOC_LARGE (empty) regions and never returns them to the kernel via
+    // free() alone. Call pressure relief at most once per second so that pages
+    // freed by QCache LRU evictions become kernel-reclaimable without paying
+    // syscall overhead on every insert.
+    static QElapsedTimer lastPressureRelief;
+    if (!lastPressureRelief.isValid() || lastPressureRelief.elapsed() >= 1000) {
+        malloc_zone_pressure_relief(nullptr, 0);
+        lastPressureRelief.start();
+    }
+#endif
 }
 
 QString QVImageCore::getPixmapCacheKey(const QString &absoluteFilePath, const qint64 &fileSize,
