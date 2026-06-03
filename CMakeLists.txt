@@ -196,6 +196,16 @@ elseif(APPLE)
     set_target_properties(${PROJECT_NAME} PROPERTIES
         MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_BINARY_DIR}/Info.plist"
     )
+
+    # The Ninja generator does not copy MACOSX_BUNDLE_INFO_PLIST into the
+    # bundle automatically. Do it explicitly so the icon and Open With
+    # associations work without manual intervention.
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy
+            "${CMAKE_CURRENT_BINARY_DIR}/Info.plist"
+            "$<TARGET_BUNDLE_CONTENT_DIR:${PROJECT_NAME}>/Info.plist"
+        COMMENT "Copying Info.plist into app bundle"
+    )
 elseif(UNIX AND NOT APPLE)
     if(NOT NO_X11)
         find_package(X11 REQUIRED)
