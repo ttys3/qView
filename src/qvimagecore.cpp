@@ -21,24 +21,30 @@
 
 QCache<QString, QVImageCore::ReadData> QVImageCore::imageCache;
 
+#ifdef Q_OS_MACOS
+// macOS libmalloc never returns freed large (>128 KB) blocks to the kernel on its own.
+// They accumulate as dirty private pages in MALLOC_LARGE (empty) regions and can trigger
+// the kernel watchdog under sustained memory pressure.
+// madvise(MADV_FREE_REUSABLE) converts them to MALLOC_LARGE_REUSABLE, making the pages
+// eligible for kernel reclamation. Must be called BEFORE free() (i.e. before ~QImage()).
+static void madviseBeforeFree(const QImage &img)
+{
+    const uchar *bits = img.constBits();
+    qsizetype bytes = img.sizeInBytes();
+    if (bits && bytes > 1024 * 1024) {
+        auto start = reinterpret_cast<uintptr_t>(bits);
+        uintptr_t pg = start & ~static_cast<uintptr_t>(getpagesize() - 1);
+        madvise(reinterpret_cast<void *>(pg),
+                static_cast<size_t>(bytes) + static_cast<size_t>(start - pg),
+                MADV_FREE_REUSABLE);
+    }
+}
+#endif
+
 QVImageCore::ReadData::~ReadData()
 {
 #ifdef Q_OS_MACOS
-    // macOS libmalloc caches freed large blocks as dirty private pages in
-    // MALLOC_LARGE (empty) regions and never returns them to the kernel via
-    // free() alone. Calling madvise(MADV_FREE_REUSABLE) on the pixel buffer
-    // *before* ~QImage() calls free() converts the block to MALLOC_LARGE_REUSABLE,
-    // making those pages eligible for kernel reclamation under memory pressure.
-    // malloc_zone_pressure_relief() does not help here — it returns 0 bytes for
-    // MALLOC_LARGE allocations on Apple Silicon / macOS 26.x.
-    const uchar *bits = image.constBits();
-    qsizetype bytes = image.sizeInBytes();
-    if (bits && bytes > 1024 * 1024) {
-        auto start = reinterpret_cast<uintptr_t>(bits);
-        uintptr_t pgStart = start & ~static_cast<uintptr_t>(getpagesize() - 1);
-        size_t pgSize = static_cast<size_t>(bytes) + static_cast<size_t>(start - pgStart);
-        madvise(reinterpret_cast<void *>(pgStart), pgSize, MADV_FREE_REUSABLE);
-    }
+    madviseBeforeFree(image);
 #endif
 }
 
@@ -116,9 +122,8 @@ void QVImageCore::loadFile(const QString &fileName, bool isReloading)
     // check if cached already before loading the long way
     auto *cachedData = isReloading ? nullptr : QVImageCore::imageCache.take(cacheKey);
     if (cachedData != nullptr) {
-        ReadData readData = *cachedData;
+        loadPixmap(std::move(*cachedData));
         delete cachedData;
-        loadPixmap(readData);
     }
     // or see if the preloader is already working on it
     else if (preloadFilesInProgress.contains(sanitaryFileName)) {
@@ -156,6 +161,12 @@ QVImageCore::ReadData QVImageCore::readFile(const QString &fileName,
     }
 
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
+#ifdef Q_OS_MACOS
+    // The source-format buffer (e.g. RGB888 for JPEG) will be freed inside convertTo().
+    // Mark it REUSABLE first so libmalloc exposes it to kernel reclamation.
+    if (!readImage.isNull() && readImage.format() != QImage::Format_ARGB32_Premultiplied)
+        madviseBeforeFree(readImage);
+#endif
     readImage.convertTo(QImage::Format::Format_ARGB32_Premultiplied);
 #else
     readImage = readImage.convertToFormat(QImage::Format::Format_ARGB32_Premultiplied);
@@ -177,8 +188,12 @@ QVImageCore::ReadData QVImageCore::readFile(const QString &fileName,
         readImage.setColorSpace(QColorSpace::SRgb);
 
     // Convert image color space if we have a target that's different
-    if (targetColorSpace.isValid() && readImage.colorSpace() != targetColorSpace)
+    if (targetColorSpace.isValid() && readImage.colorSpace() != targetColorSpace) {
+#ifdef Q_OS_MACOS
+        madviseBeforeFree(readImage);
+#endif
         readImage.convertToColorSpace(targetColorSpace);
+    }
 #endif
 
     QFileInfo fileInfo(fileName);
@@ -194,7 +209,7 @@ QVImageCore::ReadData QVImageCore::readFile(const QString &fileName,
     return readData;
 }
 
-void QVImageCore::loadPixmap(const ReadData &readData)
+void QVImageCore::loadPixmap(ReadData readData)
 {
     if (readData.errorData.hasError) {
         currentFileDetails = getEmptyFileDetails();
@@ -217,6 +232,14 @@ void QVImageCore::loadPixmap(const ReadData &readData)
         return;
     }
 
+#ifdef Q_OS_MACOS
+    // Madvise the outgoing pixmap's pixel data right before replacing it.
+    // QRasterPlatformPixmap::toImage() returns a shared (COW) reference — no copy.
+    // After the assignment below destroys the old QPixmap, those pages are freed
+    // as MALLOC_LARGE_REUSABLE instead of the unrecoverable MALLOC_LARGE (empty).
+    if (!loadedPixmap.isNull())
+        madviseBeforeFree(loadedPixmap.toImage());
+#endif
     loadedPixmap = QPixmap::fromImage(matchCurrentRotation(readData.image));
 
     // Set file details
@@ -511,14 +534,15 @@ void QVImageCore::requestCachingFile(const QString &filePath, const QColorSpace 
     auto *cacheFutureWatcher = new QFutureWatcher<ReadData>();
     connect(cacheFutureWatcher, &QFutureWatcher<ReadData>::finished, this,
             [cacheFutureWatcher, this]() {
-                const ReadData readData = cacheFutureWatcher->result();
-                if (waitingOnPreloadFile == readData.absoluteFilePath) {
-                    loadPixmap(readData);
+                ReadData readData = cacheFutureWatcher->result();
+                const QString filePath = readData.absoluteFilePath;
+                if (waitingOnPreloadFile == filePath) {
+                    loadPixmap(std::move(readData));
                     waitingOnPreloadFile = QString();
                 } else {
                     addToCache(std::move(readData));
                 }
-                preloadFilesInProgress.removeAll(readData.absoluteFilePath);
+                preloadFilesInProgress.removeAll(filePath);
                 cacheFutureWatcher->deleteLater();
             });
 
@@ -531,7 +555,7 @@ void QVImageCore::requestCachingFile(const QString &filePath, const QColorSpace 
 #endif
 }
 
-void QVImageCore::addToCache(const ReadData &&readData)
+void QVImageCore::addToCache(ReadData &&readData)
 {
     if (readData.image.isNull())
         return;

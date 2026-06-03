@@ -87,13 +87,13 @@ public:
 
     void loadFile(const QString &fileName, bool isReloading = false);
     ReadData readFile(const QString &fileName, const QColorSpace &targetColorSpace);
-    void loadPixmap(const ReadData &readData);
+    void loadPixmap(ReadData readData);
     void closeImage();
     QList<CompatibleFile> getCompatibleFiles(const QString &dirPath) const;
     void updateFolderInfo(QString dirPath = QString());
     void requestCaching();
     void requestCachingFile(const QString &filePath, const QColorSpace &targetColorSpace);
-    void addToCache(const ReadData &&readImageAndFileInfo);
+    void addToCache(ReadData &&readImageAndFileInfo);
     static QString getPixmapCacheKey(const QString &absoluteFilePath, const qint64 &fileSize,
                                      const QColorSpace &targetColorSpace);
     QColorSpace getTargetColorSpace() const;
