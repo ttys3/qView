@@ -79,6 +79,8 @@ public:
         QSize imageSize;
         QColorSpace targetColorSpace;
         ErrorData errorData;
+
+        ~ReadData();
     };
 
     explicit QVImageCore(QObject *parent = nullptr);

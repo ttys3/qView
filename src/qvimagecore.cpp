@@ -4,7 +4,8 @@
 #include "qvcocoafunctions.h"
 #include "qvlinuxx11functions.h"
 #ifdef Q_OS_MACOS
-#include <malloc/malloc.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <cstring>
 #include <random>
@@ -19,6 +20,27 @@
 #include <QScreen>
 
 QCache<QString, QVImageCore::ReadData> QVImageCore::imageCache;
+
+QVImageCore::ReadData::~ReadData()
+{
+#ifdef Q_OS_MACOS
+    // macOS libmalloc caches freed large blocks as dirty private pages in
+    // MALLOC_LARGE (empty) regions and never returns them to the kernel via
+    // free() alone. Calling madvise(MADV_FREE_REUSABLE) on the pixel buffer
+    // *before* ~QImage() calls free() converts the block to MALLOC_LARGE_REUSABLE,
+    // making those pages eligible for kernel reclamation under memory pressure.
+    // malloc_zone_pressure_relief() does not help here — it returns 0 bytes for
+    // MALLOC_LARGE allocations on Apple Silicon / macOS 26.x.
+    const uchar *bits = image.constBits();
+    qsizetype bytes = image.sizeInBytes();
+    if (bits && bytes > 1024 * 1024) {
+        auto start = reinterpret_cast<uintptr_t>(bits);
+        uintptr_t pgStart = start & ~static_cast<uintptr_t>(getpagesize() - 1);
+        size_t pgSize = static_cast<size_t>(bytes) + static_cast<size_t>(start - pgStart);
+        madvise(reinterpret_cast<void *>(pgStart), pgSize, MADV_FREE_REUSABLE);
+    }
+#endif
+}
 
 QVImageCore::QVImageCore(QObject *parent) : QObject(parent)
 {
@@ -521,19 +543,6 @@ void QVImageCore::addToCache(const ReadData &&readData)
 
     qint64 pixmapMemoryKiB = qMax(pixmapMemoryBytes / 1024, 1LL);
     QVImageCore::imageCache.insert(cacheKey, new ReadData(std::move(readData)), pixmapMemoryKiB);
-
-#ifdef Q_OS_MACOS
-    // macOS libmalloc retains freed large blocks as dirty private pages in
-    // MALLOC_LARGE (empty) regions and never returns them to the kernel via
-    // free() alone. Call pressure relief at most once per second so that pages
-    // freed by QCache LRU evictions become kernel-reclaimable without paying
-    // syscall overhead on every insert.
-    static QElapsedTimer lastPressureRelief;
-    if (!lastPressureRelief.isValid() || lastPressureRelief.elapsed() >= 1000) {
-        malloc_zone_pressure_relief(nullptr, 0);
-        lastPressureRelief.start();
-    }
-#endif
 }
 
 QString QVImageCore::getPixmapCacheKey(const QString &absoluteFilePath, const qint64 &fileSize,
