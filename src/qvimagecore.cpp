@@ -27,8 +27,18 @@ QCache<QString, QVImageCore::ReadData> QVImageCore::imageCache;
 // the kernel watchdog under sustained memory pressure.
 // madvise(MADV_FREE_REUSABLE) converts them to MALLOC_LARGE_REUSABLE, making the pages
 // eligible for kernel reclamation. Must be called BEFORE free() (i.e. before ~QImage()).
+//
+// CRITICAL: only ever madvise a buffer we EXCLUSIVELY own (refcount == 1). QImage is
+// copy-on-write and Qt's raster backend shares the pixel buffer aggressively:
+// QPixmap::fromImage() takes over the source buffer and QPixmap::toImage() hands back a
+// shallow copy (see qpixmap_raster.cpp). As a result a cached ReadData::image is routinely
+// still referenced by loadedPixmap. Marking a *shared* buffer REUSABLE would let the kernel
+// purge pages that are still live, corrupting the displayed or cached image (black/garbled)
+// on next access. isDetached() (== d->ref == 1) is the guarantee that we are the sole owner.
 static void madviseBeforeFree(const QImage &img)
 {
+    if (!img.isDetached())
+        return;
     const uchar *bits = img.constBits();
     qsizetype bytes = img.sizeInBytes();
     if (bits && bytes > 1024 * 1024) {
@@ -161,12 +171,6 @@ QVImageCore::ReadData QVImageCore::readFile(const QString &fileName,
     }
 
 #if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
-#ifdef Q_OS_MACOS
-    // The source-format buffer (e.g. RGB888 for JPEG) will be freed inside convertTo().
-    // Mark it REUSABLE first so libmalloc exposes it to kernel reclamation.
-    if (!readImage.isNull() && readImage.format() != QImage::Format_ARGB32_Premultiplied)
-        madviseBeforeFree(readImage);
-#endif
     readImage.convertTo(QImage::Format::Format_ARGB32_Premultiplied);
 #else
     readImage = readImage.convertToFormat(QImage::Format::Format_ARGB32_Premultiplied);
@@ -188,12 +192,8 @@ QVImageCore::ReadData QVImageCore::readFile(const QString &fileName,
         readImage.setColorSpace(QColorSpace::SRgb);
 
     // Convert image color space if we have a target that's different
-    if (targetColorSpace.isValid() && readImage.colorSpace() != targetColorSpace) {
-#ifdef Q_OS_MACOS
-        madviseBeforeFree(readImage);
-#endif
+    if (targetColorSpace.isValid() && readImage.colorSpace() != targetColorSpace)
         readImage.convertToColorSpace(targetColorSpace);
-    }
 #endif
 
     QFileInfo fileInfo(fileName);
@@ -232,14 +232,6 @@ void QVImageCore::loadPixmap(ReadData readData)
         return;
     }
 
-#ifdef Q_OS_MACOS
-    // Madvise the outgoing pixmap's pixel data right before replacing it.
-    // QRasterPlatformPixmap::toImage() returns a shared (COW) reference — no copy.
-    // After the assignment below destroys the old QPixmap, those pages are freed
-    // as MALLOC_LARGE_REUSABLE instead of the unrecoverable MALLOC_LARGE (empty).
-    if (!loadedPixmap.isNull())
-        madviseBeforeFree(loadedPixmap.toImage());
-#endif
     loadedPixmap = QPixmap::fromImage(matchCurrentRotation(readData.image));
 
     // Set file details
