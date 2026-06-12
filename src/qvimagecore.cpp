@@ -8,6 +8,7 @@
 #include <unistd.h>
 #endif
 #include <cstring>
+#include <memory>
 #include <random>
 #include <QMessageBox>
 #include <QDir>
@@ -41,13 +42,18 @@ static void madviseBeforeFree(const QImage &img)
         return;
     const uchar *bits = img.constBits();
     qsizetype bytes = img.sizeInBytes();
-    if (bits && bytes > 1024 * 1024) {
-        auto start = reinterpret_cast<uintptr_t>(bits);
-        uintptr_t pg = start & ~static_cast<uintptr_t>(getpagesize() - 1);
-        madvise(reinterpret_cast<void *>(pg),
-                static_cast<size_t>(bytes) + static_cast<size_t>(start - pg),
-                MADV_FREE_REUSABLE);
-    }
+    // Buffers below 1 MiB are left to libmalloc's own size-capped large-entry
+    // cache; a syscall per small free doesn't pay for itself.
+    if (!bits || bytes <= 1024 * 1024)
+        return;
+    auto start = reinterpret_cast<uintptr_t>(bits);
+    // Large malloc blocks are page-aligned. If an unaligned pointer ever shows
+    // up here (an image wrapping foreign memory), skip it — rounding down would
+    // extend the madvise range into a neighboring live allocation. The kernel
+    // page-rounds the length itself.
+    if (start & static_cast<uintptr_t>(getpagesize() - 1))
+        return;
+    madvise(reinterpret_cast<void *>(start), static_cast<size_t>(bytes), MADV_FREE_REUSABLE);
 }
 #endif
 
@@ -130,10 +136,10 @@ void QVImageCore::loadFile(const QString &fileName, bool isReloading)
     QString cacheKey = getPixmapCacheKey(sanitaryFileName, fileInfo.size(), targetColorSpace);
 
     // check if cached already before loading the long way
-    auto *cachedData = isReloading ? nullptr : QVImageCore::imageCache.take(cacheKey);
+    std::unique_ptr<ReadData> cachedData(isReloading ? nullptr
+                                                     : QVImageCore::imageCache.take(cacheKey));
     if (cachedData != nullptr) {
         loadPixmap(std::move(*cachedData));
-        delete cachedData;
     }
     // or see if the preloader is already working on it
     else if (preloadFilesInProgress.contains(sanitaryFileName)) {
@@ -232,7 +238,17 @@ void QVImageCore::loadPixmap(ReadData readData)
         return;
     }
 
-    loadedPixmap = QPixmap::fromImage(matchCurrentRotation(readData.image));
+    QImage displayImage = matchCurrentRotation(readData.image);
+    loadedPixmap = QPixmap::fromImage(displayImage);
+#ifdef Q_OS_MACOS
+    // The outgoing image just lost its QPixmap reference in the assignment
+    // above; lastDisplayedImage is now its final handle. If the image cache no
+    // longer co-owns the buffer (preloading disabled, oversized insert reject,
+    // rotated copy, entry already evicted), the isDetached() gate inside lets
+    // it be marked kernel-reclaimable before the assignment below frees it.
+    madviseBeforeFree(lastDisplayedImage);
+#endif
+    lastDisplayedImage = displayImage;
 
     // Set file details
     currentFileDetails.isPixmapLoaded = true;
@@ -283,6 +299,10 @@ void QVImageCore::closeImage()
 void QVImageCore::loadEmptyPixmap()
 {
     loadedPixmap = QPixmap();
+#ifdef Q_OS_MACOS
+    madviseBeforeFree(lastDisplayedImage);
+#endif
+    lastDisplayedImage = QImage();
     loadedMovie.stop();
     loadedMovie.setFileName("");
 
@@ -700,6 +720,10 @@ void QVImageCore::rotateImage(int rotation)
     }
 
     loadedPixmap.convertFromImage(transformedImage);
+#ifdef Q_OS_MACOS
+    madviseBeforeFree(lastDisplayedImage);
+#endif
+    lastDisplayedImage = transformedImage;
 
     currentFileDetails.loadedPixmapSize = QSize(loadedPixmap.width(), loadedPixmap.height());
     emit updateLoadedPixmapItem();
