@@ -104,6 +104,9 @@ public:
     void requestCaching();
     void requestCachingFile(const QString &filePath, const QColorSpace &targetColorSpace);
     void addToCache(ReadData &&readImageAndFileInfo);
+    // Sheds cached images when the OS reports memory pressure: trims the LRU
+    // half on a warning, drops everything on critical. Main thread only.
+    static void respondToMemoryPressure(bool critical);
     static QString getPixmapCacheKey(const QString &absoluteFilePath, const qint64 &fileSize,
                                      const QColorSpace &targetColorSpace);
     QColorSpace getTargetColorSpace() const;

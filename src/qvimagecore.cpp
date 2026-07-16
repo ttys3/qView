@@ -4,6 +4,7 @@
 #include "qvcocoafunctions.h"
 #include "qvlinuxx11functions.h"
 #ifdef Q_OS_MACOS
+#include <dispatch/dispatch.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -55,6 +56,36 @@ static void madviseBeforeFree(const QImage &img)
         return;
     madvise(reinterpret_cast<void *>(start), static_cast<size_t>(bytes), MADV_FREE_REUSABLE);
 }
+
+// The image cache is a pure performance optimization, yet it can pin gigabytes
+// of decoded images (or the swap they occupy once paged out) while the OS is
+// begging applications for memory. Shed it on system memory-pressure events.
+// The handler runs on the main GCD queue — Qt's Cocoa event dispatcher drives
+// the main runloop — i.e. on the Qt main thread, where every other access to
+// the non-thread-safe QCache happens. Uses plain libdispatch, so it also works
+// in NO_COCOA builds. The source intentionally lives for the whole process.
+static dispatch_source_t memoryPressureSource;
+
+static void installMemoryPressureRelief()
+{
+    static bool installed = false;
+    if (installed)
+        return;
+    installed = true;
+
+    memoryPressureSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_main_queue());
+    if (!memoryPressureSource)
+        return;
+
+    dispatch_source_set_event_handler_f(memoryPressureSource, [](void *) {
+        const uintptr_t pressure = dispatch_source_get_data(memoryPressureSource);
+        QVImageCore::respondToMemoryPressure(pressure & DISPATCH_MEMORYPRESSURE_CRITICAL);
+    });
+    dispatch_resume(memoryPressureSource);
+}
 #endif
 
 QVImageCore::ReadData::~ReadData()
@@ -64,8 +95,26 @@ QVImageCore::ReadData::~ReadData()
 #endif
 }
 
+void QVImageCore::respondToMemoryPressure(bool critical)
+{
+    if (critical) {
+        QVImageCore::imageCache.clear();
+    } else {
+        // Trim the LRU half but keep the hot half so browsing stays responsive
+        // on machines that hover in the warning state. Evicted entries go
+        // through ~ReadData, so their buffers are returned to the kernel.
+        const auto maxCost = QVImageCore::imageCache.maxCost();
+        QVImageCore::imageCache.setMaxCost(maxCost / 2);
+        QVImageCore::imageCache.setMaxCost(maxCost);
+    }
+}
+
 QVImageCore::QVImageCore(QObject *parent) : QObject(parent)
 {
+#ifdef Q_OS_MACOS
+    installMemoryPressureRelief();
+#endif
+
 // Set allocation limit to 8 GiB on Qt6
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QImageReader::setAllocationLimit(8192);
